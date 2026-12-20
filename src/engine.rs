@@ -1,8 +1,10 @@
 //! The matching engine core: price-time priority limit order book with
 //! O(1) place/cancel/match operations and O(1) best-bid/best-ask lookup.
 //!
-//! This module intentionally performs **no heap allocation** inside
-//! [`Engine::process_order`] or [`Engine::cancel_order`]: all storage
+//! This module intentionally performs **no heap allocation** inside the
+//! calls that change the book ([`Engine::submit_order`],
+//! [`Engine::reduce_order`], [`Engine::cancel_order`] and the mass
+//! cancels): all storage
 //! (order arena, hash map, price-level arrays, bitsets) is allocated once
 //! up front in [`Engine::new`], and execution reports are streamed to a
 //! caller-supplied [`EventSink`] instead of being collected internally.
@@ -843,6 +845,12 @@ impl Engine {
                 // limit, every later tick in this direction is worse too.
                 break;
             }
+            // A set bit over an empty level would be chosen again forever:
+            // stop loudly instead of spinning.
+            assert!(
+                !levels[tick].is_empty(),
+                "bitset marks an empty price level"
+            );
 
             loop {
                 if *remaining == 0 {
@@ -2349,6 +2357,15 @@ mod tests {
         assert_eq!(engine.best_ask(), None);
         assert!(engine.depth_snapshot(Side::Sell, usize::MAX).is_empty());
         assert_eq!(engine.live_order_count(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "bitset marks an empty price level")]
+    fn a_bit_over_an_empty_level_stops_matching_loudly() {
+        let mut engine = Engine::new(8);
+        // No public call can do this; it stands for a bookkeeping bug.
+        engine.ask_bitset.set(100);
+        engine.process_order(1, Side::Buy, 100, 1, &mut |_: Event| {});
     }
 
     #[test]

@@ -653,6 +653,20 @@ fn capacity_bytes(next_offset: usize, spare_records: usize) -> io::Result<usize>
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAL capacity overflows usize"))
 }
 
+/// The most a full log grows by in one step (1 GiB).
+const MAX_GROWTH_BYTES: usize = 1 << 30;
+
+/// The size a full log of `capacity_bytes` grows to: twice as large, but
+/// never more than [`MAX_GROWTH_BYTES`] larger. `None` if it overflows.
+///
+/// Doubling amortizes remapping: many appends can follow each growth. A
+/// file always holds its header and room for one record, so doubling adds
+/// room for at least one more. The limit keeps a large log from asking for
+/// its whole size again in free disk space to append one record.
+fn grown_capacity(capacity_bytes: usize) -> Option<usize> {
+    capacity_bytes.checked_add(capacity_bytes.min(MAX_GROWTH_BYTES))
+}
+
 /// An existing log, locked for writing and read into memory once: what a
 /// restart replays and what its writer continues are the same bytes.
 struct LockedLog {
@@ -902,10 +916,7 @@ impl WalWriter {
     }
 
     fn grow(&mut self) -> io::Result<()> {
-        // Doubling amortizes remapping: many appends can follow each growth.
-        // The file always holds the header, so doubling leaves room for at
-        // least one more record.
-        let new_capacity = self.capacity_bytes.checked_mul(2).ok_or_else(|| {
+        let new_capacity = grown_capacity(self.capacity_bytes).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "WAL capacity overflows usize")
         })?;
         // Extending a file while it is mapped is allowed on every supported
@@ -1434,7 +1445,36 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)] // Miri cannot map files.
+    fn growth_doubles_a_small_log_and_is_bounded_for_a_large_one() {
+        assert_eq!(grown_capacity(192), Some(384));
+        assert_eq!(grown_capacity(MAX_GROWTH_BYTES), Some(2 * MAX_GROWTH_BYTES));
+        assert_eq!(
+            grown_capacity(MAX_GROWTH_BYTES + 72),
+            Some(2 * MAX_GROWTH_BYTES + 72),
+            "a log above the limit grows by the limit, not by its own size"
+        );
+        assert_eq!(grown_capacity(usize::MAX - 8), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_live_log_can_be_read_while_its_writer_appends() {
+        let path = TempPath::new("live_read");
+        let mut writer = WalWriter::create(&path.0, &test_engine(), 4).unwrap();
+        writer.append(sample(0)).unwrap();
+        writer.append(sample(1)).unwrap();
+        // Not finalized: the file is still mapped, locked and preallocated.
+        assert_eq!(read_all(&path.0).unwrap(), [sample(0), sample(1)]);
+
+        writer.append(sample(3)).unwrap();
+        let replica = replay(&path.0, &mut |_: Event| {}).unwrap();
+        assert_eq!(replica.capacity(), TEST_CAPACITY);
+        assert_eq!(read_all(&path.0).unwrap().len(), 3);
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn append_grow_finalize_and_read_back() {
         let path = TempPath::new("roundtrip");
         let mut writer = WalWriter::create(&path.0, &test_engine(), 4).unwrap();

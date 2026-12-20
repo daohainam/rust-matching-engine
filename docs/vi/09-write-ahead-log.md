@@ -139,7 +139,8 @@ ràng; chỉ `encode` và `decode` mới xử lý cách bố trí byte:
 
 ```rust
 pub struct WalRecord {
-    pub kind: WalRecordKind,   // NewOrder, Cancel, Reduce, CancelAccount, CancelAll
+    pub kind: WalRecordKind,   // NewOrder, Cancel, Reduce, CancelAccount, CancelAll,
+                               // SetRiskLimits
     pub side: Side,            // the zero value (Buy, Limit, Allow, 0) when unused
     pub order_type: OrderType,
     pub self_trade_prevention: SelfTradePrevention,
@@ -312,7 +313,7 @@ flowchart TD
 - **Định kích thước trước** giúp trường hợp thường gặp không cần lời gọi hệ
   thống nào khi ghi thêm (lần ghi đầu tiên vào mỗi page mới của vùng ánh xạ vẫn có
   thể gây ra page fault).
-- **Mở rộng** là nhân đôi kích thước tệp rồi ánh xạ lại. Thao tác này chậm hơn trường hợp thông thường, cần
+- **Mở rộng** là nhân đôi kích thước tệp (mỗi lần tối đa thêm 1 GiB) rồi ánh xạ lại. Thao tác này chậm hơn trường hợp thông thường, cần
   nhiều syscall và gây ra một đợt tăng độ trễ (latency spike), nên hãy chọn
   `capacity_records` đủ lớn cho lượng yêu cầu của bạn.
 - **`flush()` đồng bộ dữ liệu xuống đĩa và chặn cho đến khi hoàn tất (blocking), bảo đảm độ bền vững (durability)**. `memmap2` gọi `msync(MS_SYNC)`
@@ -354,6 +355,7 @@ pub fn apply_to<S: EventSink + ?Sized>(&self, engine: &mut Engine, sink: &mut S)
         WalRecordKind::Reduce => { engine.reduce_order(self.order_id, self.qty, sink); }
         WalRecordKind::CancelAccount => { engine.cancel_account(self.account, sink); }
         WalRecordKind::CancelAll => { engine.cancel_all(sink); }
+        WalRecordKind::SetRiskLimits => engine.set_risk_limits(self.risk_limits()),
     }
 }
 ```
@@ -727,7 +729,9 @@ vậy. Nhật ký rỗng vẫn được chấp nhận, vì đó chính là nội
 Tệp checkpoint được ghi **nguyên tử** (atomic), vì checkpoint ghi dở còn tệ hơn
 không có checkpoint: `write_checkpoint` tạo tệp riêng `path.tmp.<pid>.<id>`,
 đồng bộ tệp xuống đĩa, đổi tên để thay thế
-`path`, rồi đồng bộ cả thư mục trên Unix để lần đổi tên vẫn tồn tại sau mất điện.
+`path`, rồi đồng bộ cả thư mục trên Unix để lần đổi tên vẫn tồn tại sau mất điện (Windows
+không có thao tác đồng bộ thư mục: ở đó việc đổi tên vẫn là nguyên tử, nhưng sau
+mất điện hệ thống tệp có thể đưa mốc lưu trạng thái cũ trở lại).
 Các lần ghi đồng thời dùng tệp tạm khác nhau, nên không lần ghi nào có thể sửa
 checkpoint mà lần ghi khác đã công bố. Sự cố xảy ra ở bất kỳ thời điểm nào cũng chỉ để
 lại checkpoint cũ hoặc checkpoint mới; các lần ghi sau bỏ qua tệp tạm còn sót lại.

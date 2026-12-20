@@ -1,8 +1,10 @@
-//! Verifies that `Engine::process_order`, `Engine::reduce_order`,
-//! `Engine::cancel_order` and `Engine::cancel_all` never allocate on the
-//! heap, by installing a
-//! counting global allocator for the whole test binary and asserting the
-//! allocation counter is unchanged across a sustained processing loop.
+//! Verifies that the `Engine` calls that change the book never allocate on
+//! the heap, by installing a counting global allocator for the whole test
+//! binary and asserting the allocation counter is unchanged across a
+//! sustained processing loop: first hand-written flows, then the random
+//! request stream of the other tests (every order type, self-trade
+//! prevention, rejections, reductions, mass cancels, risk limits), on a
+//! small book that is often full and on a ladder of 300,000 ticks.
 //!
 //! The counter is process-wide: it sees allocations from *every* thread, not
 //! only the one under test. That is sound only while this is the binary's
@@ -12,7 +14,35 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod common;
+
+use common::{Op, OpGenerator};
 use matching_engine::{Engine, Event, EventBatch, Side};
+
+/// Random requests per engine in the measured window.
+const RANDOM_OPS: usize = 20_000;
+
+fn apply(engine: &mut Engine, op: Op, events: &mut EventBatch) {
+    match op {
+        Op::Place(order) => engine.submit_order(order, events),
+        Op::Cancel { order_id } => {
+            engine.cancel_order(order_id, events);
+        }
+        Op::Reduce {
+            order_id,
+            reduce_by,
+        } => {
+            engine.reduce_order(order_id, reduce_by, events);
+        }
+        Op::CancelAccount { account } => {
+            engine.cancel_account(account, events);
+        }
+        Op::CancelAll => {
+            engine.cancel_all(events);
+        }
+        Op::SetRiskLimits(limits) => engine.set_risk_limits(limits),
+    }
+}
 
 struct CountingAllocator;
 
@@ -52,7 +82,27 @@ fn hot_path_performs_zero_heap_allocations() {
         deep_book.process_order(i, Side::Sell, 100, 1, &mut events);
     }
 
+    // The random streams: a 64-order book that is full most of the time,
+    // and a wide ladder whose bitset has more levels.
+    const WIDE_TICKS: usize = 300_000;
+    let mut random_runs = [
+        (Engine::new(64), OpGenerator::new(21)),
+        (
+            Engine::with_ticks(1_024, WIDE_TICKS),
+            OpGenerator::with_ticks(22, WIDE_TICKS as u32),
+        ),
+    ];
+
     let before = ALLOC_COUNT.load(Ordering::SeqCst);
+
+    for (random_engine, generator) in &mut random_runs {
+        for _ in 0..RANDOM_OPS {
+            let op = generator.next_op();
+            events.clear();
+            apply(random_engine, op, &mut events);
+            std::hint::black_box(&events);
+        }
+    }
 
     // Resting orders (no matches).
     for i in 5_000..10_000u64 {
@@ -92,7 +142,7 @@ fn hot_path_performs_zero_heap_allocations() {
     let after = ALLOC_COUNT.load(Ordering::SeqCst);
     assert_eq!(
         after, before,
-        "process_order/cancel_order must not perform heap allocations"
+        "calls that change the book must not perform heap allocations"
     );
     assert_eq!(trades, 500);
 }

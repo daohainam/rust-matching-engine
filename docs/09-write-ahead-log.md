@@ -134,7 +134,8 @@ and `decode` know the byte layout:
 
 ```rust
 pub struct WalRecord {
-    pub kind: WalRecordKind,   // NewOrder, Cancel, Reduce, CancelAccount, CancelAll
+    pub kind: WalRecordKind,   // NewOrder, Cancel, Reduce, CancelAccount, CancelAll,
+                               // SetRiskLimits
     pub side: Side,            // the zero value (Buy, Limit, Allow, 0) when unused
     pub order_type: OrderType,
     pub self_trade_prevention: SelfTradePrevention,
@@ -302,7 +303,7 @@ flowchart TD
   section promises is safe. (The lock file stays on disk; it is empty.)
 - **Pre-sizing** means the common case makes no system call on append (the
   first write to each new page of the map can still cause a page fault).
-- **Growth** doubles the file and remaps it. That is a syscall-heavy slow path,
+- **Growth** doubles the file (by at most 1 GiB at a time) and remaps it. That is a syscall-heavy slow path,
   a latency spike, so pick `capacity_records` large enough for your volume.
 - **`flush()` is a blocking durability barrier**, not a hint. `memmap2` calls
   `msync(MS_SYNC)` on Unix, and `FlushViewOfFile` followed by `FlushFileBuffers`
@@ -344,6 +345,7 @@ pub fn apply_to<S: EventSink + ?Sized>(&self, engine: &mut Engine, sink: &mut S)
         WalRecordKind::Reduce => { engine.reduce_order(self.order_id, self.qty, sink); }
         WalRecordKind::CancelAccount => { engine.cancel_account(self.account, sink); }
         WalRecordKind::CancelAll => { engine.cancel_all(sink); }
+        WalRecordKind::SetRiskLimits => engine.set_risk_limits(self.risk_limits()),
     }
 }
 ```
@@ -716,7 +718,9 @@ at a checkpoint holds (exercise 16).
 The checkpoint file is written **atomically**, because a half-written checkpoint
 would be worse than none: `write_checkpoint` creates a unique
 `path.tmp.<pid>.<id>` file, syncs it, renames it over `path`, and on Unix syncs the
-directory so the rename itself survives a power loss. Overlapping writes use
+directory so the rename itself survives a power loss (Windows has no directory
+sync: the rename is atomic there, but a power loss may bring back the older
+checkpoint). Overlapping writes use
 different temporary files; none can modify a checkpoint another write has
 published. A crash at any point leaves either the old checkpoint or the new one;
 a leftover temporary file is skipped by future writes.

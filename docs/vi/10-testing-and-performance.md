@@ -260,8 +260,9 @@ Những gì nó **không** chứng minh:
   luồng. Vì vậy, phép đo chỉ chính xác khi đây là kiểm thử duy nhất trong tệp thực thi đó
   (tệp có ghi chú điều này), vì bộ chạy kiểm thử (test harness) chạy các kiểm thử song song trên nhiều
   luồng.
-- Nó chỉ chạy các đường đi nêu trên, chứ không phải mọi đầu vào có thể (ví dụ
-  các đường từ chối lệnh).
+- Nó chạy các đường đi nêu trên và 40,000 yêu cầu từ luồng ngẫu nhiên ở 10.2 (mọi
+  loại lệnh, chống tự khớp, các đường từ chối, hủy hàng loạt), chứ không phải mọi
+  đầu vào có thể.
 - `depth_snapshot` *có* cấp phát và cố tình bị loại ra.
 
 Có thể chạy kiểm thử ở cả hai cấu hình; kiểm thử đều đạt:

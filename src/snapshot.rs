@@ -232,8 +232,10 @@ fn temporary_path(path: &Path, id: u64) -> PathBuf {
 }
 
 /// Makes a rename inside `path`'s directory durable. Unix keeps directory
-/// entries apart from file contents, so syncing the file is not enough;
-/// on Windows a rename that returned is durable already.
+/// entries apart from file contents, so syncing the file is not enough.
+/// Windows offers no directory sync, so nothing more is done there: the
+/// rename is atomic, but after a power loss the file system may still
+/// bring back the older checkpoint.
 fn sync_parent_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
