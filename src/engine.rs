@@ -273,9 +273,36 @@ impl Engine {
     /// Panics if `order_capacity` is invalid (see [`new`](Self::new)), or if
     /// `ticks` is zero or above [`MAX_LADDER_TICKS`] (2^24).
     pub fn with_ticks(order_capacity: usize, ticks: usize) -> Self {
+        Self::with_id_map(
+            order_capacity,
+            ticks,
+            FlatHashMap::with_capacity(order_capacity),
+        )
+    }
+
+    /// Like [`with_ticks`](Self::with_ticks), but with an explicit seed for
+    /// the ID map's hash instead of a random one.
+    ///
+    /// Matching results never depend on the seed; the layout of the ID map
+    /// does. A test that fixes the seed can therefore reproduce a failure
+    /// that only one layout shows. Do not use it for an engine that takes
+    /// order IDs from outside: a seed an adversary can guess gives up the
+    /// protection against deliberately colliding IDs.
+    ///
+    /// # Panics
+    /// Panics like [`with_ticks`](Self::with_ticks).
+    pub fn with_ticks_and_seed(order_capacity: usize, ticks: usize, seed: u64) -> Self {
+        Self::with_id_map(
+            order_capacity,
+            ticks,
+            FlatHashMap::with_capacity_and_seed(order_capacity, seed),
+        )
+    }
+
+    fn with_id_map(order_capacity: usize, ticks: usize, id_map: FlatHashMap) -> Self {
         Self {
             pool: OrderPool::new(order_capacity),
-            id_map: FlatHashMap::with_capacity(order_capacity),
+            id_map,
             bid_bitset: TickBitset::new(ticks),
             ask_bitset: TickBitset::new(ticks),
             bid_levels: vec![PriceLevel::empty(); ticks].into_boxed_slice(),

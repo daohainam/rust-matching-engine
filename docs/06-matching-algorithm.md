@@ -86,10 +86,10 @@ flowchart TD
     T -- yes --> I["allocate an arena slot for the remainder"]
     I --> J{"slot available?"}
     J -- no --> K["emit OrderRejected(BookFull)"]
-    J -- yes --> L["id_map.insert<br/>push_back onto own price level"]
+    J -- yes --> L["push_back onto own price level"]
     L --> M{"push_back succeeded?<br/>(no quantity overflow)"}
-    M -- no --> N["undo: id_map.remove, free slot<br/>emit OrderRejected(LevelQuantityOverflow)"]
-    M -- yes --> O["set own bitset bit"]
+    M -- no --> N["undo: free slot<br/>emit OrderRejected(LevelQuantityOverflow)"]
+    M -- yes --> O["set own bitset bit<br/>id_map.insert"]
     K --> P(["sequence += 1<br/>return"])
     N --> P
     O --> P
@@ -176,10 +176,10 @@ rejection with one `if let`.
 match side {
     Side::Buy  => Self::match_incoming(&mut self.pool, &mut self.ask_levels,
                       &mut self.ask_bitset, &mut self.id_map, &mut self.trades,
-                      order_id, price_tick, &mut remaining, sink, Crossing::TakerBuy),
+                      &order, &mut remaining, sink, Crossing::TakerBuy),
     Side::Sell => Self::match_incoming(&mut self.pool, &mut self.bid_levels,
                       &mut self.bid_bitset, &mut self.id_map, &mut self.trades,
-                      order_id, price_tick, &mut remaining, sink, Crossing::TakerSell),
+                      &order, &mut remaining, sink, Crossing::TakerSell),
 }
 ```
 
@@ -353,25 +353,29 @@ Trades the taker made before meeting its own order stand.
 
 ## 6.4 Phase 4: resting the remainder
 
-(Excerpt, abridged: the `Sell` arm mirrors the `Buy` arm.)
+(Excerpt, abridged.)
 
 ```rust
-match self.pool.allocate(order_id, side, price_tick, remaining, self.sequence) {
-    Some(idx) => {
-        self.id_map.insert(order_id, idx);
-        let rested = match side {
-            Side::Buy  => { let ok = self.bid_levels[price_tick as usize].push_back(&mut self.pool, idx);
-                            if ok { self.bid_bitset.set(price_tick as usize); } ok }
-            Side::Sell => { /* same with ask_levels / ask_bitset */ }
-        };
-        if !rested {
-            self.id_map.remove(order_id);   // roll back
-            self.pool.free(idx);
-            sink.emit(Event::OrderRejected { order_id, reason: RejectReason::LevelQuantityOverflow });
-        }
-    }
-    None => sink.emit(Event::OrderRejected { order_id, reason: RejectReason::BookFull }),
+// In `submit_order`, once matching is done and a remainder may rest:
+if let Err(reason) = self.rest(remainder) {
+    sink.emit(Event::OrderRejected { order_id, reason });
 }
+
+// `Engine::rest`:
+let idx = self.pool
+    .allocate(order_id, account, side, price_tick, remaining_qty, self.sequence)
+    .ok_or(RejectReason::BookFull)?;
+let (levels, bitset) = match side {
+    Side::Buy  => (&mut self.bid_levels, &mut self.bid_bitset),
+    Side::Sell => (&mut self.ask_levels, &mut self.ask_bitset),
+};
+if !levels[price_tick as usize].push_back(&mut self.pool, idx) {
+    self.pool.free(idx);                       // roll back
+    return Err(RejectReason::LevelQuantityOverflow);
+}
+bitset.set(price_tick as usize);
+self.id_map.insert(order_id, idx);             // last, so there is never an id to undo
+Ok(())
 ```
 
 Two things can prevent an order from resting, and both produce `OrderRejected`
@@ -380,7 +384,7 @@ Two things can prevent an order from resting, and both produce `OrderRejected`
 | Cause | `RejectReason` | Why | Cleanup |
 |---|---|---|---|
 | Arena full (`allocate` returns `None`) | `BookFull` | `order_capacity` resting orders already exist | nothing to undo |
-| Level quantity overflow (`push_back` returns `false`) | `LevelQuantityOverflow` | `total_qty` would exceed `u64::MAX` | remove the id from `id_map`, free the slot |
+| Level quantity overflow (`push_back` returns `false`) | `LevelQuantityOverflow` | `total_qty` would exceed `u64::MAX` | free the slot (the id is not in `id_map` yet) |
 
 > [!IMPORTANT]
 > **In practice, a capacity rejection only happens to an order that did not trade.**
@@ -396,7 +400,7 @@ Two things can prevent an order from resting, and both produce `OrderRejected`
 >
 > So the reachable rejection sequence is just `[OrderAccepted, OrderRejected]`.
 > The differential test in `tests/model_check.rs` checks this on every one of its
-> 160,000 random calls, many of them on a 64-order arena that is full most of the
+> 200,000 random calls, many of them on a 64-order arena that is full most of the
 > time: a call that ends in `OrderRejected` after `OrderAccepted` must contain no
 > `Trade`. Run it with `cargo test --test model_check`. If you change the engine so
 > both can happen, that assertion fails, and consumers must then treat the trades
@@ -691,8 +695,9 @@ debugging. (It uses `wrapping_add`, so it never panics.)
 `trade_id` of the last trade. It only ever changes inside the matching loop, which
 is deterministic, so a replay of the same requests numbers every trade the same
 way, and downstream can use the ids to spot duplicates and gaps (chapter 7). A
-`u64` that grows by one per trade does not overflow in practice, so it uses a
-plain `+= 1`.
+`u64` that grows by one per trade does not overflow in practice. The increment is
+still checked, `checked_add(1).expect("trade ids overflow u64")`: a wrapped
+counter would hand out a `trade_id` twice, so the engine stops instead (6.3).
 
 **`#[inline(always)]` on tiny accessors** (`best_bid`, `best_ask`,
 `live_order_count`, the bitset and pool accessors) removes call overhead in the
@@ -701,7 +706,7 @@ hot loop.
 ## 6.11 Try it yourself
 
 Run every engine test, then the differential test that compares the engine with
-a deliberately simple reference book over 160,000 random calls:
+a deliberately simple reference book over 200,000 random calls:
 
 ```sh
 cargo test engine::

@@ -366,14 +366,30 @@ call even while a writer is appending to the same file: it gets a copy, and at
 worst that copy ends in a half-written record, which fails its checksum and ends
 the log.
 
-**Restarting after a crash** takes three steps:
+**Restarting after a crash** is one call:
 
-1. `replay` the log. It builds a fresh `Engine` **with the capacity and tick
+```rust
+let (engine, wal) = WalWriter::recover(&path, 16_384, &mut events)?;
+```
+
+It takes the log's lock, reads the file once, and then does what `replay` and
+`open_append` do:
+
+1. It replays the log: it builds a fresh `Engine` **with the capacity and tick
    count the log records** and applies every valid record.
-2. Continue the same log with `open_append(path, &engine, spare)`. It stops at
-   the same first invalid record that `replay` did, discards everything after it,
-   and appends from there.
-3. Only then start accepting new requests.
+2. It continues the same log: it stops at the same first invalid record,
+   discards everything after it, and appends from there.
+
+Only then start accepting new requests.
+
+> [!WARNING]
+> **Do not restart with `replay` followed by `open_append`.** They read the file
+> twice, and only the second read holds the lock. An earlier instance that is
+> still shutting down can append a record between the two; the new writer then
+> continues after a request its engine never applied, and the next recovery
+> builds another book. Nothing reports it. `recover` reads once, under the lock,
+> so the engine has applied exactly the `wal.len()` records the writer continues
+> after. Plain `replay` is for a replica or an audit, which never write.
 
 Here is what the file looks like at each step, for a writer that crashed while
 writing its fourth record:
@@ -668,6 +684,11 @@ let checkpoint = read_checkpoint(&checkpoint_path)?;
 let mut engine = Engine::restore(&checkpoint.snapshot)?;
 replay_from(&log_path, &mut engine, checkpoint.next_sequence, &mut events)?;
 ```
+
+To carry on writing the log afterwards, replace the last line with
+`WalWriter::recover_from(&log_path, &mut engine, checkpoint.next_sequence, spare, &mut events)?`:
+it is `replay_from` and `open_append` in one step, under the lock, for the reason
+given in 9.5, and it returns the writer.
 
 `replay_from` skips every record before `next_sequence` (the snapshot holds their
 effect already), applies the rest with `apply_to`, and refuses an engine whose

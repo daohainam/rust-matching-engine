@@ -376,14 +376,31 @@ hàm vẫn an toàn khi bộ ghi đang ghi vào cùng tệp: nó đọc một b�
 xấu nhất bản sao kết thúc bằng bản ghi ghi dở. Bản ghi đó không qua được checksum
 và đánh dấu điểm kết thúc của nhật ký.
 
-**Khởi động lại sau sự cố** gồm ba bước:
+**Khởi động lại sau sự cố** chỉ cần một lời gọi:
 
-1. Phát lại nhật ký bằng `replay`. Hàm khởi tạo một `Engine` mới **với dung lượng và số tick mà nhật ký ghi
-   lại** và áp dụng toàn bộ bản ghi hợp lệ.
-2. Mở nhật ký để ghi tiếp bằng `open_append(path, &engine, spare)`. Hàm dừng tại đúng
-   bản ghi không hợp lệ đầu tiên mà `replay` gặp, bỏ mọi thứ phía sau rồi ghi tiếp
-   từ đó.
-3. Chỉ sau đó mới bắt đầu nhận yêu cầu mới.
+```rust
+let (engine, wal) = WalWriter::recover(&path, 16_384, &mut events)?;
+```
+
+Hàm lấy khóa của nhật ký, đọc tệp đúng một lần, rồi làm những việc mà `replay` và
+`open_append` làm:
+
+1. Phát lại nhật ký: khởi tạo một `Engine` mới **với dung lượng và số tick mà nhật
+   ký ghi lại** và áp dụng toàn bộ bản ghi hợp lệ.
+2. Mở nhật ký để ghi tiếp: dừng tại đúng bản ghi không hợp lệ đầu tiên đó, bỏ mọi
+   thứ phía sau rồi ghi tiếp từ đó.
+
+Chỉ sau đó mới bắt đầu nhận yêu cầu mới.
+
+> [!WARNING]
+> **Đừng khởi động lại bằng `replay` rồi `open_append`.** Hai hàm này đọc tệp hai
+> lần, và chỉ lần đọc thứ hai giữ khóa. Một tiến trình cũ đang tắt dở vẫn có thể
+> ghi thêm một bản ghi vào giữa hai lần đọc; bộ ghi mới khi đó ghi tiếp sau một yêu
+> cầu mà bộ khớp lệnh của nó chưa từng áp dụng, và lần khôi phục kế tiếp sẽ dựng ra
+> một sổ lệnh khác. Không có lỗi nào được báo. `recover` chỉ đọc một lần trong khi
+> giữ khóa, nên bộ khớp lệnh đã áp dụng đúng `wal.len()` bản ghi mà bộ ghi sẽ ghi
+> tiếp sau đó. `replay` thuần túy dành cho bản sao (replica) hoặc việc kiểm tra,
+> vốn không bao giờ ghi.
 
 Đây là trạng thái của tệp ở từng bước, với một bộ ghi dừng đột ngột đúng lúc đang ghi
 bản ghi thứ tư:
@@ -679,6 +696,11 @@ let checkpoint = read_checkpoint(&checkpoint_path)?;
 let mut engine = Engine::restore(&checkpoint.snapshot)?;
 replay_from(&log_path, &mut engine, checkpoint.next_sequence, &mut events)?;
 ```
+
+Để ghi tiếp vào nhật ký sau đó, hãy thay dòng cuối bằng
+`WalWriter::recover_from(&log_path, &mut engine, checkpoint.next_sequence, spare, &mut events)?`:
+hàm này gộp `replay_from` và `open_append` thành một bước trong khi giữ khóa, vì lý
+do đã nêu ở 9.5, và trả về bộ ghi.
 
 `replay_from` bỏ qua toàn bộ bản ghi đứng trước `next_sequence` (snapshot đã ghi nhận kết quả
 của các yêu cầu này), áp dụng phần còn lại bằng `apply_to` và từ chối bộ khớp lệnh có
