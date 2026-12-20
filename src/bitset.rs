@@ -177,7 +177,9 @@ impl TickBitset {
         let mut index = 0;
         for level in (0..self.levels).rev() {
             let word = self.words[self.offsets[level] + index];
-            debug_assert!(word != 0);
+            // Checked in every build: a zero word would name a tick that
+            // is not set, and matching would trust it.
+            assert!(word != 0, "bitset summary names an empty word");
             index = index * 64 + word.trailing_zeros() as usize;
         }
         Some(index)
@@ -194,7 +196,9 @@ impl TickBitset {
         let mut index = 0;
         for level in (0..self.levels).rev() {
             let word = self.words[self.offsets[level] + index];
-            debug_assert!(word != 0);
+            // Checked in every build: a zero word would name a tick that
+            // is not set, and matching would trust it.
+            assert!(word != 0, "bitset summary names an empty word");
             index = index * 64 + (63 - word.leading_zeros() as usize);
         }
         Some(index)

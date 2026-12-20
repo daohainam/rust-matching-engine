@@ -26,8 +26,8 @@ pub enum Side {
 }
 
 /// A single resting (or in-flight) order record. Kept small and `Copy` so
-/// it packs densely into the arena; sized to fit within a single 64-byte
-/// cache line.
+/// it packs densely into the arena: 48 bytes, so three records share two
+/// 64-byte cache lines and many straddle a line boundary.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct Order {

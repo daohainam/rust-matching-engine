@@ -1,6 +1,6 @@
 //! The worked example from chapter 1 (section 1.10), step by step.
 //!
-//! Every order is sent to a fresh engine, and after each step the program
+//! Every order is sent to the same engine, and after each step the program
 //! prints the events the engine emitted and the book as a ladder of price
 //! levels. Compare the output with the tables and diagrams in chapter 1.
 //!

@@ -1,8 +1,10 @@
 //! The matching engine core: price-time priority limit order book with
 //! O(1) place/cancel/match operations and O(1) best-bid/best-ask lookup.
 //!
-//! This module intentionally performs **no heap allocation** inside
-//! [`Engine::process_order`] or [`Engine::cancel_order`]: all storage
+//! This module intentionally performs **no heap allocation** inside the
+//! calls that change the book ([`Engine::submit_order`],
+//! [`Engine::reduce_order`], [`Engine::cancel_order`] and the mass
+//! cancels): all storage
 //! (order arena, hash map, price-level arrays, bitsets) is allocated once
 //! up front in [`Engine::new`], and execution reports are streamed to a
 //! caller-supplied [`EventSink`] instead of being collected internally.
@@ -273,9 +275,36 @@ impl Engine {
     /// Panics if `order_capacity` is invalid (see [`new`](Self::new)), or if
     /// `ticks` is zero or above [`MAX_LADDER_TICKS`] (2^24).
     pub fn with_ticks(order_capacity: usize, ticks: usize) -> Self {
+        Self::with_id_map(
+            order_capacity,
+            ticks,
+            FlatHashMap::with_capacity(order_capacity),
+        )
+    }
+
+    /// Like [`with_ticks`](Self::with_ticks), but with an explicit seed for
+    /// the ID map's hash instead of a random one.
+    ///
+    /// Matching results never depend on the seed; the layout of the ID map
+    /// does. A test that fixes the seed can therefore reproduce a failure
+    /// that only one layout shows. Do not use it for an engine that takes
+    /// order IDs from outside: a seed an adversary can guess gives up the
+    /// protection against deliberately colliding IDs.
+    ///
+    /// # Panics
+    /// Panics like [`with_ticks`](Self::with_ticks).
+    pub fn with_ticks_and_seed(order_capacity: usize, ticks: usize, seed: u64) -> Self {
+        Self::with_id_map(
+            order_capacity,
+            ticks,
+            FlatHashMap::with_capacity_and_seed(order_capacity, seed),
+        )
+    }
+
+    fn with_id_map(order_capacity: usize, ticks: usize, id_map: FlatHashMap) -> Self {
         Self {
             pool: OrderPool::new(order_capacity),
-            id_map: FlatHashMap::with_capacity(order_capacity),
+            id_map,
             bid_bitset: TickBitset::new(ticks),
             ask_bitset: TickBitset::new(ticks),
             bid_levels: vec![PriceLevel::empty(); ticks].into_boxed_slice(),
@@ -816,6 +845,12 @@ impl Engine {
                 // limit, every later tick in this direction is worse too.
                 break;
             }
+            // A set bit over an empty level would be chosen again forever:
+            // stop loudly instead of spinning.
+            assert!(
+                !levels[tick].is_empty(),
+                "bitset marks an empty price level"
+            );
 
             loop {
                 if *remaining == 0 {
@@ -2322,6 +2357,15 @@ mod tests {
         assert_eq!(engine.best_ask(), None);
         assert!(engine.depth_snapshot(Side::Sell, usize::MAX).is_empty());
         assert_eq!(engine.live_order_count(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "bitset marks an empty price level")]
+    fn a_bit_over_an_empty_level_stops_matching_loudly() {
+        let mut engine = Engine::new(8);
+        // No public call can do this; it stands for a bookkeeping bug.
+        engine.ask_bitset.set(100);
+        engine.process_order(1, Side::Buy, 100, 1, &mut |_: Event| {});
     }
 
     #[test]

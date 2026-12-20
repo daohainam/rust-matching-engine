@@ -90,10 +90,10 @@ flowchart TD
     T -- có --> I["cấp một ô arena cho phần còn lại"]
     I --> J{"còn ô trống không?"}
     J -- không --> K["phát OrderRejected(BookFull)"]
-    J -- có --> L["id_map.insert<br/>push_back vào mức giá của chính nó"]
+    J -- có --> L["push_back vào mức giá của chính nó"]
     L --> M{"push_back thành công?<br/>(không tràn số lượng)"}
-    M -- không --> N["hoàn tác: id_map.remove, free ô<br/>phát OrderRejected(LevelQuantityOverflow)"]
-    M -- có --> O["set bit của mức giá này trong bitset"]
+    M -- không --> N["hoàn tác: free ô<br/>phát OrderRejected(LevelQuantityOverflow)"]
+    M -- có --> O["set bit của mức giá này trong bitset<br/>id_map.insert"]
     K --> P(["sequence += 1<br/>return"])
     N --> P
     O --> P
@@ -182,10 +182,10 @@ ràng; bên gọi có thể xử lý mọi trường hợp từ chối chỉ b�
 match side {
     Side::Buy  => Self::match_incoming(&mut self.pool, &mut self.ask_levels,
                       &mut self.ask_bitset, &mut self.id_map, &mut self.trades,
-                      order_id, price_tick, &mut remaining, sink, Crossing::TakerBuy),
+                      &order, &mut remaining, sink, Crossing::TakerBuy),
     Side::Sell => Self::match_incoming(&mut self.pool, &mut self.bid_levels,
                       &mut self.bid_bitset, &mut self.id_map, &mut self.trades,
-                      order_id, price_tick, &mut remaining, sink, Crossing::TakerSell),
+                      &order, &mut remaining, sink, Crossing::TakerSell),
 }
 ```
 
@@ -362,25 +362,29 @@ lệnh của chính tài khoản mình vẫn giữ nguyên hiệu lực.
 
 ## 6.4 Giai đoạn 4: cho phần còn lại nằm chờ trong sổ
 
-(Đoạn trích đã rút gọn: nhánh `Sell` đối xứng với nhánh `Buy`.)
+(Đoạn trích đã rút gọn.)
 
 ```rust
-match self.pool.allocate(order_id, side, price_tick, remaining, self.sequence) {
-    Some(idx) => {
-        self.id_map.insert(order_id, idx);
-        let rested = match side {
-            Side::Buy  => { let ok = self.bid_levels[price_tick as usize].push_back(&mut self.pool, idx);
-                            if ok { self.bid_bitset.set(price_tick as usize); } ok }
-            Side::Sell => { /* same with ask_levels / ask_bitset */ }
-        };
-        if !rested {
-            self.id_map.remove(order_id);   // roll back
-            self.pool.free(idx);
-            sink.emit(Event::OrderRejected { order_id, reason: RejectReason::LevelQuantityOverflow });
-        }
-    }
-    None => sink.emit(Event::OrderRejected { order_id, reason: RejectReason::BookFull }),
+// In `submit_order`, once matching is done and a remainder may rest:
+if let Err(reason) = self.rest(remainder) {
+    sink.emit(Event::OrderRejected { order_id, reason });
 }
+
+// `Engine::rest`:
+let idx = self.pool
+    .allocate(order_id, account, side, price_tick, remaining_qty, self.sequence)
+    .ok_or(RejectReason::BookFull)?;
+let (levels, bitset) = match side {
+    Side::Buy  => (&mut self.bid_levels, &mut self.bid_bitset),
+    Side::Sell => (&mut self.ask_levels, &mut self.ask_bitset),
+};
+if !levels[price_tick as usize].push_back(&mut self.pool, idx) {
+    self.pool.free(idx);                       // roll back
+    return Err(RejectReason::LevelQuantityOverflow);
+}
+bitset.set(price_tick as usize);
+self.id_map.insert(order_id, idx);             // last, so there is never an id to undo
+Ok(())
 ```
 
 Có hai nguyên nhân khiến một lệnh không thể nằm chờ trong sổ, và cả hai đều tạo
@@ -389,7 +393,7 @@ ra `OrderRejected` **sau** `OrderAccepted`:
 | Nguyên nhân | `RejectReason` | Lý do | Dọn dẹp |
 |---|---|---|---|
 | Arena đầy (`allocate` trả về `None`) | `BookFull` | đã có `order_capacity` lệnh đang nằm chờ | không có gì để hoàn tác |
-| Tổng số lượng của mức giá bị tràn (`push_back` trả về `false`) | `LevelQuantityOverflow` | `total_qty` sẽ vượt quá `u64::MAX` | xóa ID khỏi `id_map`, giải phóng ô |
+| Tổng số lượng của mức giá bị tràn (`push_back` trả về `false`) | `LevelQuantityOverflow` | `total_qty` sẽ vượt quá `u64::MAX` | giải phóng ô (ID chưa được thêm vào `id_map`) |
 
 > [!IMPORTANT]
 > **Trên thực tế, việc từ chối vì hết dung lượng chỉ xảy ra với lệnh chưa giao
@@ -407,7 +411,7 @@ ra `OrderRejected` **sau** `OrderAccepted`:
 > Vì vậy chuỗi sự kiện từ chối thực sự có thể xảy ra chỉ là
 > `[OrderAccepted, OrderRejected]`. Kiểm thử đối chiếu (differential test)
 > trong `tests/model_check.rs` kiểm tra điều này trên từng lời gọi trong số
-> 160,000 lời gọi ngẫu nhiên của nó, nhiều lời gọi chạy trên arena chỉ chứa được 64
+> 200,000 lời gọi ngẫu nhiên của nó, nhiều lời gọi chạy trên arena chỉ chứa được 64
 > lệnh và đầy gần như suốt thời gian: lời gọi nào kết thúc bằng `OrderRejected`
 > sau `OrderAccepted` thì không được chứa `Trade` nào. Bạn chạy nó bằng
 > `cargo test --test model_check`. Nếu bạn sửa bộ khớp lệnh để cả hai có thể xảy ra
@@ -721,8 +725,9 @@ không bao giờ panic.)
 vốn có tính tất định (deterministic), nên khi chạy lại (replay) cùng các yêu cầu
 đó thì mọi giao dịch đều được đánh số y như cũ, và bên nhận sự kiện có thể dùng các ID
 này để phát hiện giao dịch bị gửi lặp hoặc bị thiếu (chương 7). Một số `u64` tăng thêm
-một cho mỗi giao dịch thì trên thực tế không bao giờ tràn, nên nó dùng `+= 1`
-bình thường.
+một cho mỗi giao dịch thì trên thực tế không bao giờ tràn. Phép cộng vẫn được kiểm tra,
+`checked_add(1).expect("trade ids overflow u64")`: bộ đếm bị tràn sẽ cấp trùng một
+`trade_id`, nên bộ khớp lệnh dừng lại thay vì chạy tiếp (6.3).
 
 **`#[inline(always)]` trên các hàm truy cập (accessor) rất nhỏ** (`best_bid`, `best_ask`,
 `live_order_count`, các accessor của bitset và pool) loại bỏ chi phí gọi hàm
@@ -731,7 +736,7 @@ trong hot path.
 ## 6.11 Tự thực hành
 
 Chạy mọi kiểm thử của bộ khớp lệnh, sau đó chạy kiểm thử đối chiếu giữa bộ khớp lệnh và một sổ
-lệnh tham chiếu được cố ý viết thật đơn giản, với 160,000 lời gọi ngẫu nhiên:
+lệnh tham chiếu được cố ý viết thật đơn giản, với 200,000 lời gọi ngẫu nhiên:
 
 ```sh
 cargo test engine::

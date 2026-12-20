@@ -4,12 +4,14 @@
 //! # Architecture
 //! - [`pool`]: pre-allocated order arena + intrusive doubly-linked FIFO
 //!   queues (index-based, no pointer chasing).
-//! - [`bitset`]: hierarchical 2-level bitset price ladder for O(1) best
+//! - [`bitset`]: hierarchical bitset price ladder (one to four levels,
+//!   by the number of ticks) for O(1) best
 //!   bid/ask resolution via hardware bit-scan intrinsics.
 //! - [`hashmap`]: fixed-capacity, randomly seeded open-addressing flat hash
 //!   map from order ID (`u64`) to arena slot (`u32`), for O(1) cancellation.
 //! - [`engine`]: the single-threaded matching core tying the above
-//!   together (`process_order`, `cancel_order`).
+//!   together (`submit_order`, `reduce_order`, `cancel_order`, and the
+//!   mass cancels).
 //! - [`events`]: execution report events, the [`EventSink`] trait the
 //!   engine streams them through, and a bounded allocation-free
 //!   [`EventBatch`] sink.
@@ -20,9 +22,9 @@
 //! - [`snapshot`]: the engine's complete state, and checkpoint files that
 //!   let recovery start from a snapshot instead of the first logged request.
 //!
-//! All data structures used on the hot path (`Engine::process_order`,
-//! `Engine::cancel_order`) are pre-allocated up front; the engine performs
-//! no heap allocation, `malloc`, or `Box::new` while processing an order.
+//! All data structures used on the hot path (every `Engine` call that
+//! changes the book) are pre-allocated up front; the engine performs
+//! no heap allocation, `malloc`, or `Box::new` while processing a request.
 //! Events are streamed to a caller-supplied [`EventSink`], so a call stays
 //! allocation-free as long as the sink does (for example a reused
 //! [`EventBatch`] or a `Vec<Event>` with reserved capacity).

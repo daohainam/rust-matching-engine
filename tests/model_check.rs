@@ -384,7 +384,10 @@ struct Coverage {
 }
 
 fn run(seed: u64, ops: usize, capacity: usize, ticks: u32, coverage: &mut Coverage) {
-    let mut engine = Engine::with_ticks(capacity, ticks as usize);
+    // The ID map's layout follows from the seed too, so a failure that
+    // depends on it (a probe run that wraps around the table, say) happens
+    // again when the seed in the message is run again.
+    let mut engine = Engine::with_ticks_and_seed(capacity, ticks as usize, seed);
     let mut model = ReferenceBook::new(capacity, ticks);
     let mut generator = OpGenerator::with_ticks(seed, ticks);
     let mut events = Vec::new();

@@ -25,6 +25,10 @@
 //! let feeder = std::thread::spawn(move || {
 //!     for i in 0..10 {
 //!         while producer.push(i).is_err() {
+//!             // Full: wait for the consumer, unless it is gone for good.
+//!             if producer.is_disconnected() {
+//!                 return;
+//!             }
 //!             std::hint::spin_loop();
 //!         }
 //!     }
@@ -104,6 +108,15 @@ unsafe impl<T: Send> Sync for Shared<T> {}
 /// # Panics
 /// Panics if `capacity` is zero or its next power of two overflows `usize`.
 pub fn spsc_channel<T: Copy + Send>(capacity: usize) -> (Producer<T>, Consumer<T>) {
+    channel_starting_at(capacity, 0)
+}
+
+/// A ring buffer whose cursors both start at `start`. Any start behaves the
+/// same; the tests use one just below `usize::MAX` to cross the wraparound.
+fn channel_starting_at<T: Copy + Send>(
+    capacity: usize,
+    start: usize,
+) -> (Producer<T>, Consumer<T>) {
     assert!(capacity > 0, "ring buffer capacity must be positive");
     let capacity = capacity
         .checked_next_power_of_two()
@@ -113,20 +126,20 @@ pub fn spsc_channel<T: Copy + Send>(capacity: usize) -> (Producer<T>, Consumer<T
             .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
             .collect(),
         mask: capacity - 1,
-        head: CachePadded(AtomicUsize::new(0)),
-        tail: CachePadded(AtomicUsize::new(0)),
+        head: CachePadded(AtomicUsize::new(start)),
+        tail: CachePadded(AtomicUsize::new(start)),
         producer_dropped: AtomicBool::new(false),
         consumer_dropped: AtomicBool::new(false),
     });
     let producer = Producer {
         shared: Arc::clone(&shared),
-        tail: 0,
-        cached_head: 0,
+        tail: start,
+        cached_head: start,
     };
     let consumer = Consumer {
         shared,
-        head: 0,
-        cached_tail: 0,
+        head: start,
+        cached_tail: start,
     };
     (producer, consumer)
 }
@@ -308,6 +321,26 @@ mod tests {
         assert_eq!(rx.pop(), Some(6));
         assert_eq!(rx.pop(), None);
         assert!(tx.is_empty());
+    }
+
+    #[test]
+    fn cursors_wrap_around_usize_max() {
+        // Three pushes away from the wraparound, on a ring of four.
+        let (mut tx, mut rx) = channel_starting_at::<u32>(4, usize::MAX - 2);
+        for round in 0..4u32 {
+            let base = round * 10;
+            for i in 0..4 {
+                tx.push(base + i).unwrap();
+            }
+            assert_eq!(tx.push(99), Err(99), "full in round {round}");
+            assert_eq!(tx.len(), 4);
+            assert_eq!(rx.len(), 4);
+            for i in 0..4 {
+                assert_eq!(rx.pop(), Some(base + i));
+            }
+            assert_eq!(rx.pop(), None);
+            assert!(tx.is_empty());
+        }
     }
 
     #[test]

@@ -252,8 +252,9 @@ What it does **not** prove:
 - It counts allocations **for the whole process**, from every thread. That is
   only sound while it is the single test in its binary (the file says so), since
   the test harness runs tests on parallel threads.
-- It exercises the paths above, not every possible input (the rejection paths,
-  for example).
+- It exercises the paths above and 40,000 requests of the random stream from
+  10.2 (every order type, self-trade prevention, rejections, mass cancels), not
+  every possible input.
 - `depth_snapshot` *does* allocate and is deliberately excluded.
 
 Run it in both profiles if you like; it passes in each:

@@ -516,6 +516,20 @@ struct Header {
 }
 
 impl Header {
+    /// An empty engine with the capacity and tick count the log records, or
+    /// [`io::ErrorKind::InvalidData`] if an older log does not record them.
+    fn new_engine(&self) -> io::Result<Engine> {
+        let capacity = self.engine_capacity.ok_or_else(|| {
+            invalid_data("the log does not record the engine capacity it was written for".into())
+        })?;
+        if capacity >= u32::MAX as usize {
+            return Err(invalid_data(format!(
+                "engine capacity {capacity} is too large for an engine"
+            )));
+        }
+        Ok(Engine::with_ticks(capacity, self.tick_count))
+    }
+
     /// Fails with [`io::ErrorKind::InvalidInput`] unless the log was written
     /// for an engine like `engine`. An unknown capacity matches any.
     fn check_engine(&self, engine: &Engine) -> io::Result<()> {
@@ -629,6 +643,82 @@ fn lock_log(path: &Path) -> io::Result<File> {
     }
 }
 
+/// The size of a log file with `spare_records` records of room after
+/// `next_offset`, or [`io::ErrorKind::InvalidInput`] if it overflows.
+fn capacity_bytes(next_offset: usize, spare_records: usize) -> io::Result<usize> {
+    spare_records
+        .max(1)
+        .checked_mul(WAL_RECORD_SIZE)
+        .and_then(|bytes| bytes.checked_add(next_offset))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAL capacity overflows usize"))
+}
+
+/// The most a full log grows by in one step (1 GiB).
+const MAX_GROWTH_BYTES: usize = 1 << 30;
+
+/// The size a full log of `capacity_bytes` grows to: twice as large, but
+/// never more than [`MAX_GROWTH_BYTES`] larger. `None` if it overflows.
+///
+/// Doubling amortizes remapping: many appends can follow each growth. A
+/// file always holds its header and room for one record, so doubling adds
+/// room for at least one more. The limit keeps a large log from asking for
+/// its whole size again in free disk space to append one record.
+fn grown_capacity(capacity_bytes: usize) -> Option<usize> {
+    capacity_bytes.checked_add(capacity_bytes.min(MAX_GROWTH_BYTES))
+}
+
+/// An existing log, locked for writing and read into memory once: what a
+/// restart replays and what its writer continues are the same bytes.
+struct LockedLog {
+    lock: File,
+    file: File,
+    header: Header,
+    bytes: Vec<u8>,
+}
+
+impl LockedLog {
+    /// Locks before reading: the truncation in
+    /// [`continue_for`](Self::continue_for) must never run under a live
+    /// writer's mapping, and no writer may append after the read.
+    fn open(path: &Path) -> io::Result<Self> {
+        let lock = lock_log(path)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let header = validate_header(&bytes)?;
+        Ok(Self {
+            lock,
+            file,
+            header,
+            bytes,
+        })
+    }
+
+    /// Every valid record, in log order.
+    fn records(&self) -> impl Iterator<Item = WalRecord> + '_ {
+        valid_records(&self.bytes[WAL_HEADER_SIZE..])
+    }
+
+    /// Cuts the file after its last valid record and maps it for appending,
+    /// upgrading an older header to the current version for `engine`.
+    fn continue_for(self, engine: &Engine, spare_records: usize) -> io::Result<WalWriter> {
+        let valid_len = WAL_HEADER_SIZE + self.records().count() * WAL_RECORD_SIZE;
+        // Truncating (no view is mapped yet, which Windows requires) and then
+        // re-extending in `map` zero-fills everything after the valid prefix.
+        self.file.set_len(valid_len as u64)?;
+        let mut writer = WalWriter::map(self.file, self.lock, valid_len, spare_records)?;
+        if self.header.version != WAL_FORMAT_VERSION {
+            // Every older record is also valid in the current format, so
+            // only the header changes: the version, and the capacity and
+            // tick count an older log could not record. It must be durable
+            // before a record that an older reader would misread can be.
+            writer.mapping()[..WAL_HEADER_SIZE].copy_from_slice(&header_for(engine));
+            writer.flush()?;
+        }
+        Ok(writer)
+    }
+}
+
 /// Append-only memory-mapped WAL writer.
 ///
 /// The backing file is preallocated and grown (then remapped) only when
@@ -669,16 +759,29 @@ impl WalWriter {
     ) -> io::Result<Self> {
         let path = path.as_ref();
         let lock = lock_log(path)?;
+        // Checked before the file exists, so a capacity that cannot be
+        // mapped leaves nothing behind.
+        capacity_bytes(WAL_HEADER_SIZE, capacity_records)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(path)?;
-        let mut writer = Self::map(file, lock, WAL_HEADER_SIZE, capacity_records)?;
-        writer.mapping()[..WAL_HEADER_SIZE].copy_from_slice(&header_for(engine));
-        // The header must be durable before any record can be.
-        writer.flush()?;
-        Ok(writer)
+        let created =
+            Self::map(file, lock, WAL_HEADER_SIZE, capacity_records).and_then(|mut writer| {
+                writer.mapping()[..WAL_HEADER_SIZE].copy_from_slice(&header_for(engine));
+                // The header must be durable before any record can be.
+                writer.flush()?;
+                Ok(writer)
+            });
+        if created.is_err() {
+            // The file was made by this call and holds no record. Left in
+            // place it would make every later `create` fail with
+            // `AlreadyExists` and every `open_append` with a bad header. The
+            // failed writer is dropped by now, which Windows needs.
+            let _ = std::fs::remove_file(path);
+        }
+        created
     }
 
     /// Opens an existing WAL to append after its last valid record, with
@@ -703,42 +806,80 @@ impl WalWriter {
         engine: &Engine,
         spare_records: usize,
     ) -> io::Result<Self> {
-        let path = path.as_ref();
-        // Lock before reading: the truncation below must never run under a
-        // live writer's mapping.
-        let lock = lock_log(path)?;
-        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let header = validate_header(&bytes)?;
-        header.check_engine(engine)?;
-        let valid_len =
-            WAL_HEADER_SIZE + valid_records(&bytes[WAL_HEADER_SIZE..]).count() * WAL_RECORD_SIZE;
-        // Truncating (no view is mapped yet, which Windows requires) and then
-        // re-extending in `map` zero-fills everything after the valid prefix.
-        file.set_len(valid_len as u64)?;
-        let mut writer = Self::map(file, lock, valid_len, spare_records)?;
-        if header.version != WAL_FORMAT_VERSION {
-            // Every older record is also valid in the current format, so
-            // only the header changes: the version, and the capacity and
-            // tick count an older log could not record. It must be durable
-            // before a record that an older reader would misread can be.
-            writer.mapping()[..WAL_HEADER_SIZE].copy_from_slice(&header_for(engine));
-            writer.flush()?;
+        let log = LockedLog::open(path.as_ref())?;
+        log.header.check_engine(engine)?;
+        log.continue_for(engine, spare_records)
+    }
+
+    /// Restarts from the log alone: replays it like [`replay`] and opens it
+    /// for appending like [`open_append`](Self::open_append), as one step.
+    /// Returns the rebuilt engine and the writer that continues its log.
+    ///
+    /// Prefer this to calling [`replay`] and then `open_append`. Those read
+    /// the file twice, and only the second read holds the log's lock: a
+    /// writer that is still shutting down can append a record between the
+    /// two, and the new writer would then continue after a request its
+    /// engine never applied. Here the lock is taken first and the file is
+    /// read once, so the engine has applied exactly the
+    /// [`len`](Self::len) records the writer continues after.
+    ///
+    /// Fails like `open_append` (including [`io::ErrorKind::WouldBlock`]
+    /// while another writer is using the log), and like [`replay`] with
+    /// [`io::ErrorKind::InvalidData`] if the log does not record its engine
+    /// capacity. Nothing is applied to `sink` unless this succeeds.
+    pub fn recover<P, S>(path: P, spare_records: usize, sink: &mut S) -> io::Result<(Engine, Self)>
+    where
+        P: AsRef<Path>,
+        S: EventSink + ?Sized,
+    {
+        let log = LockedLog::open(path.as_ref())?;
+        let mut engine = log.header.new_engine()?;
+        let records: Vec<WalRecord> = log.records().collect();
+        let writer = log.continue_for(&engine, spare_records)?;
+        for record in &records {
+            record.apply_to(&mut engine, sink);
         }
-        Ok(writer)
+        Ok((engine, writer))
+    }
+
+    /// Restarts from a checkpoint and the log: brings `engine` up to date
+    /// like [`replay_from`] and opens the log for appending like
+    /// [`open_append`](Self::open_append), as one step. Returns how many
+    /// records it applied and the writer that continues the log.
+    ///
+    /// Like [`recover`](Self::recover), it takes the lock first and reads the
+    /// file once. Every check of `replay_from` and `open_append` runs before
+    /// anything changes: if this fails, neither `engine` nor the file was
+    /// touched.
+    pub fn recover_from<P, S>(
+        path: P,
+        engine: &mut Engine,
+        first_sequence: u64,
+        spare_records: usize,
+        sink: &mut S,
+    ) -> io::Result<(usize, Self)>
+    where
+        P: AsRef<Path>,
+        S: EventSink + ?Sized,
+    {
+        let log = LockedLog::open(path.as_ref())?;
+        log.header.check_engine(engine)?;
+        check_continuity(log.records(), first_sequence)?;
+        let records: Vec<WalRecord> = log
+            .records()
+            .filter(|record| record.sequence >= first_sequence)
+            .collect();
+        let writer = log.continue_for(engine, spare_records)?;
+        for record in &records {
+            record.apply_to(engine, sink);
+        }
+        Ok((records.len(), writer))
     }
 
     /// Sizes `file` to hold at least `spare_records` records after
     /// `next_offset` and maps it read-write.
     fn map(file: File, lock: File, next_offset: usize, spare_records: usize) -> io::Result<Self> {
-        let capacity_bytes = spare_records
-            .max(1)
-            .checked_mul(WAL_RECORD_SIZE)
-            .and_then(|bytes| bytes.checked_add(next_offset))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "WAL capacity overflows usize")
-            })?;
+        let capacity_bytes = capacity_bytes(next_offset, spare_records)?;
         file.set_len(capacity_bytes as u64)?;
         // SAFETY: the file is open read-write and the mapping never outlives
         // this writer. As with any shared file mapping, no other process may
@@ -775,10 +916,7 @@ impl WalWriter {
     }
 
     fn grow(&mut self) -> io::Result<()> {
-        // Doubling amortizes remapping: many appends can follow each growth.
-        // The file always holds the header, so doubling leaves room for at
-        // least one more record.
-        let new_capacity = self.capacity_bytes.checked_mul(2).ok_or_else(|| {
+        let new_capacity = grown_capacity(self.capacity_bytes).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "WAL capacity overflows usize")
         })?;
         // Extending a file while it is mapped is allowed on every supported
@@ -949,21 +1087,17 @@ fn check_continuity(
 ///
 /// The sequence numbers are not checked: a log replayed from its start
 /// needs none of them. [`replay_from`] does check them.
+///
+/// This reads the log without locking it, which suits a replica or an
+/// audit. To restart and continue the log, use [`WalWriter::recover`]: a
+/// writer opened after this call may find records this call never saw.
 pub fn replay<P, S>(path: P, sink: &mut S) -> io::Result<Engine>
 where
     P: AsRef<Path>,
     S: EventSink + ?Sized,
 {
     let (header, bytes) = load(path.as_ref())?;
-    let capacity = header.engine_capacity.ok_or_else(|| {
-        invalid_data("the log does not record the engine capacity it was written for".into())
-    })?;
-    if capacity >= u32::MAX as usize {
-        return Err(invalid_data(format!(
-            "engine capacity {capacity} is too large for an engine"
-        )));
-    }
-    let mut engine = Engine::with_ticks(capacity, header.tick_count);
+    let mut engine = header.new_engine()?;
     for record in valid_records(&bytes[WAL_HEADER_SIZE..]) {
         record.apply_to(&mut engine, sink);
     }
@@ -995,6 +1129,9 @@ where
 ///
 /// An empty log is accepted, and applies nothing: it is what a log started
 /// right at a checkpoint holds.
+///
+/// Like [`replay`], this does not lock the log; to restart and continue it,
+/// use [`WalWriter::recover_from`].
 pub fn replay_from<P, S>(
     path: P,
     engine: &mut Engine,
@@ -1221,6 +1358,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_failed_create_leaves_no_file_behind() {
+        let path = TempPath::new("failed_create");
+
+        let err = WalWriter::create(&path.0, &test_engine(), usize::MAX)
+            .err()
+            .expect("a capacity that overflows must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!path.0.exists(), "the failed create left a file behind");
+
+        // So the next attempt, with a capacity that fits, succeeds.
+        WalWriter::create(&path.0, &test_engine(), 4)
+            .unwrap()
+            .finalize()
+            .unwrap();
+    }
+
+    #[test]
     fn encode_decode_roundtrip() {
         for i in 0..30 {
             let record = sample(i);
@@ -1290,7 +1445,36 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)] // Miri cannot map files.
+    fn growth_doubles_a_small_log_and_is_bounded_for_a_large_one() {
+        assert_eq!(grown_capacity(192), Some(384));
+        assert_eq!(grown_capacity(MAX_GROWTH_BYTES), Some(2 * MAX_GROWTH_BYTES));
+        assert_eq!(
+            grown_capacity(MAX_GROWTH_BYTES + 72),
+            Some(2 * MAX_GROWTH_BYTES + 72),
+            "a log above the limit grows by the limit, not by its own size"
+        );
+        assert_eq!(grown_capacity(usize::MAX - 8), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_live_log_can_be_read_while_its_writer_appends() {
+        let path = TempPath::new("live_read");
+        let mut writer = WalWriter::create(&path.0, &test_engine(), 4).unwrap();
+        writer.append(sample(0)).unwrap();
+        writer.append(sample(1)).unwrap();
+        // Not finalized: the file is still mapped, locked and preallocated.
+        assert_eq!(read_all(&path.0).unwrap(), [sample(0), sample(1)]);
+
+        writer.append(sample(3)).unwrap();
+        let replica = replay(&path.0, &mut |_: Event| {}).unwrap();
+        assert_eq!(replica.capacity(), TEST_CAPACITY);
+        assert_eq!(read_all(&path.0).unwrap().len(), 3);
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn append_grow_finalize_and_read_back() {
         let path = TempPath::new("roundtrip");
         let mut writer = WalWriter::create(&path.0, &test_engine(), 4).unwrap();
@@ -1563,6 +1747,112 @@ mod tests {
             .expect_err("another capacity must be refused");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(wrong_size.live_order_count(), 0, "nothing was applied");
+    }
+
+    /// Resting buy orders with sequence numbers `0..count`.
+    fn resting_buys(count: u64) -> Vec<WalRecord> {
+        (0..count)
+            .map(|sequence| WalRecord::new_order(sequence + 1, Side::Buy, 100, 1, sequence))
+            .collect()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn recover_replays_and_continues_one_reading_of_the_log() {
+        let path = TempPath::new("recover");
+        let records = resting_buys(4);
+        // A crash image: three whole records, a torn fourth, zeroed room.
+        let mut torn = records[3].encode();
+        torn[WAL_RECORD_SIZE - 1] ^= 0xFF;
+        let crashed = image(&[
+            records[0].encode(),
+            records[1].encode(),
+            records[2].encode(),
+            torn,
+            [0; WAL_RECORD_SIZE],
+        ]);
+        std::fs::write(&path.0, crashed).unwrap();
+
+        let mut events: Vec<Event> = Vec::new();
+        let (mut engine, mut writer) = WalWriter::recover(&path.0, 4, &mut events).unwrap();
+        assert_eq!(engine.capacity(), TEST_CAPACITY);
+        assert_eq!(engine.live_order_count(), 3);
+        assert_eq!(
+            writer.len(),
+            3,
+            "the writer continues after what was applied"
+        );
+        assert_eq!(events.len(), 3);
+
+        // The log carries on from there, and replays to the same book.
+        writer.append(records[3]).unwrap();
+        records[3].apply_to(&mut engine, &mut events);
+        writer.finalize().unwrap();
+        assert_eq!(read_all(&path.0).unwrap(), records);
+        let replica = replay(&path.0, &mut |_: Event| {}).unwrap();
+        assert_eq!(replica.snapshot(), engine.snapshot());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn recover_is_refused_while_another_writer_is_live() {
+        let path = TempPath::new("recover_lock");
+        let mut live = WalWriter::create(&path.0, &test_engine(), 4).unwrap();
+        live.append(sample(0)).unwrap();
+
+        let mut events: Vec<Event> = Vec::new();
+        let err = WalWriter::recover(&path.0, 4, &mut events)
+            .err()
+            .expect("a log that can still change must not be recovered");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let mut engine = test_engine();
+        let err = WalWriter::recover_from(&path.0, &mut engine, 0, 4, &mut events)
+            .err()
+            .expect("a log that can still change must not be recovered");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(events.is_empty(), "nothing was applied");
+
+        // The live writer is undisturbed.
+        live.append(sample(1)).unwrap();
+        live.finalize().unwrap();
+        assert_eq!(read_all(&path.0).unwrap(), [sample(0), sample(1)]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn recover_from_continues_a_checkpoint_and_the_log() {
+        let path = TempPath::new("recover_from");
+        let records = resting_buys(8);
+        let mut live = test_engine();
+        let mut writer = WalWriter::create(&path.0, &live, 4).unwrap();
+        let mut snapshot = None;
+        for record in &records {
+            writer.append(*record).unwrap();
+            record.apply_to(&mut live, &mut |_: Event| {});
+            if record.sequence == 4 {
+                snapshot = Some(live.snapshot());
+            }
+        }
+        writer.finalize().unwrap();
+        let snapshot = snapshot.unwrap();
+        let before = std::fs::read(&path.0).unwrap();
+
+        // A checkpoint the log cannot continue is refused before anything
+        // changes: the engine, and the file.
+        let mut ahead = Engine::restore(&snapshot).unwrap();
+        let err = WalWriter::recover_from(&path.0, &mut ahead, 20, 4, &mut |_: Event| {})
+            .err()
+            .expect("a checkpoint ahead of the log must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(ahead.snapshot(), snapshot, "nothing was applied");
+        assert_eq!(std::fs::read(&path.0).unwrap(), before, "log was modified");
+
+        let mut restored = Engine::restore(&snapshot).unwrap();
+        let (applied, writer) =
+            WalWriter::recover_from(&path.0, &mut restored, 5, 4, &mut |_: Event| {}).unwrap();
+        assert_eq!(applied, 3);
+        assert_eq!(writer.len(), 8);
+        assert_eq!(restored.snapshot(), live.snapshot());
     }
 
     /// Writes a log of resting buy orders numbered by `sequences`, replays
